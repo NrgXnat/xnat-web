@@ -68,6 +68,7 @@ import org.nrg.xft.utils.ValidationUtils.ValidationResults;
 import org.nrg.xft.utils.ValidationUtils.XFTValidator;
 import org.nrg.xft.utils.XMLValidator;
 import org.nrg.xft.utils.zip.ZipUtils;
+import org.nrg.xft.utils.UnsafePathException;
 import org.nrg.xnat.archive.ResourceData;
 import org.nrg.xnat.exceptions.UnsupportedRemoteFilesOperationException;
 import org.nrg.xnat.helpers.resource.XnatResourceInfo;
@@ -1156,6 +1157,11 @@ public class DefaultCatalogService implements CatalogService {
                     } else {
                         FileUtils.copyFileToDirectory(file, destination);
                     }
+                } catch (UnsafePathException e) {
+                    // The archive was refused because one of its entries leads outside of the folder. That is not
+                    // a failed copy, so the archive is not stored as a file in its place: the refusal goes to the
+                    // caller, who would otherwise be told the upload worked.
+                    throw e;
                 } catch (IOException e) {
                     log.error("Error copying {} to {}, attempting to copy as input stream", resource.getFilename(),
                             destination, e);

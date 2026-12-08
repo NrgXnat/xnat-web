@@ -129,8 +129,27 @@ dependencyManagement {
     }
 }
 
+// Tests that mock static methods need Mockito's inline mock maker, which Mockito 2 doesn't have (4.11 is the last
+// line that runs on Java 8). The other tests use PowerMock 2.0.5, which works only with the Mockito 2 that the
+// parent BOM pins, so the two can't share a class path. The static-mocking tests therefore have their own source
+// set, src/inlineMockTest, and their own task, inlineMockTest, which "check" runs after "test".
+sourceSets {
+    inlineMockTest {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
+configurations {
+    inlineMockTestImplementation.extendsFrom implementation, providedCompile
+    inlineMockTestRuntimeOnly.extendsFrom runtimeOnly, providedRuntime
+}
+
 configurations.all {
-    resolutionStrategy.force "org.mockito:mockito-core:${dependencyManagement.importedProperties["mockito.version"] as String}"
+    // The inlineMockTest source set brings its own Mockito.
+    if (!name.startsWith("inlineMockTest")) {
+        resolutionStrategy.force "org.mockito:mockito-core:${dependencyManagement.importedProperties["mockito.version"] as String}"
+    }
 }
 
 dependencies {
@@ -326,6 +345,13 @@ dependencies {
     testImplementation "org.powermock:powermock-module-junit4"
     testImplementation "org.awaitility:awaitility:4.2.0"
 
+    inlineMockTestImplementation "junit:junit"
+    inlineMockTestImplementation "org.springframework:spring-test"
+    inlineMockTestImplementation "org.assertj:assertj-core"
+    inlineMockTestImplementation "org.hamcrest:hamcrest"
+    inlineMockTestImplementation "org.mockito:mockito-core:4.11.0"
+    inlineMockTestImplementation "org.mockito:mockito-inline:4.11.0"
+
     javadocCoverage "com.manoelcampos:javadoc-coverage"
 }
 
@@ -460,6 +486,26 @@ test {
         }
     }
 }
+
+task inlineMockTest(type: Test) {
+    description = "Runs the tests that mock static methods, with Mockito's inline mock maker."
+    group = "verification"
+    testClassesDirs = sourceSets.inlineMockTest.output.classesDirs
+    classpath = sourceSets.inlineMockTest.runtimeClasspath
+    systemProperties["xnat.home"] = "${buildDir}/tmp/test"
+    shouldRunAfter test
+    testLogging {
+        events "passed", "skipped", "failed"
+        showStandardStreams = false
+        afterSuite { desc, result ->
+            if (!desc.parent) {
+                println "\nInline-mock test results: ${result.resultType} (${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped)"
+            }
+        }
+    }
+}
+
+check.dependsOn inlineMockTest
 
 jacoco {
     toolVersion = dependencyManagement.importedProperties["jacoco.version"] as String

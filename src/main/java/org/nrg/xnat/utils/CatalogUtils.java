@@ -19,6 +19,7 @@ import org.apache.commons.io.filefilter.*;
 import org.apache.commons.lang3.RegExUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.nrg.action.ClientException;
 import org.nrg.action.ServerException;
 import org.nrg.config.entities.Configuration;
 import org.nrg.config.exceptions.ConfigServiceException;
@@ -35,6 +36,8 @@ import org.nrg.xft.event.EventMetaI;
 import org.nrg.xft.event.EventUtils;
 import org.nrg.xft.security.UserI;
 import org.nrg.xft.utils.FileUtils;
+import org.nrg.xft.utils.UnsafePathException;
+import org.restlet.data.Status;
 import org.nrg.xft.utils.fileExtraction.FileExtractor;
 import org.nrg.xft.utils.zip.ZipUtils;
 import org.nrg.xnat.helpers.resource.XnatResourceInfo;
@@ -1335,7 +1338,8 @@ public class CatalogUtils {
      * @param parentPath        Path to catalog file directory
      * @param project           The project
      * @param destParentPath    Path to catalog file directory desired output location
-     * @return File object represented by CatEntryI
+     * @return File object represented by CatEntryI, or null if there is none or its path leads outside of the
+     *         catalog's folder (see {@link CatalogEntryPathInfo#isWithinCatalogFolder()})
      */
     @Nullable
     public static File getFile(CatEntryI entry,
@@ -1347,6 +1351,9 @@ public class CatalogUtils {
         }
 
         CatalogEntryPathInfo info = new CatalogEntryPathInfo(entry, parentPath, destParentPath);
+        if (!info.isWithinCatalogFolder()) {
+            return null;
+        }
         return getFileOnLocalFileSystem(info.entryPath, info.entryPathDest, project);
     }
 
@@ -1354,6 +1361,8 @@ public class CatalogUtils {
         public String entryPath;            // may be full archive-local path or uri
         public String entryPathDest;        // full path to destination location
         public String catalogRelativePath;  // path relative to catalog
+
+        private final boolean withinCatalogFolder;
 
         public CatalogEntryPathInfo(CatEntryI entry, String parentPath) {
             this(entry, parentPath, null);
@@ -1364,14 +1373,96 @@ public class CatalogUtils {
 
             String uri = entry.getUri();
             catalogRelativePath = getRelativePathForCatalogEntry(entry, parentPath);
-            if (FileUtils.IsUrl(uri, true)) {
+            final boolean remote = FileUtils.IsUrl(uri, true);
+            if (remote) {
                 entryPath = uri;
             } else {
                 entryPath = StringUtils.replace(FileUtils.AppendRootPath(parentPath, catalogRelativePath),
                         "\\", "/");
             }
             entryPathDest = StringUtils.replace(FileUtils.AppendRootPath(destParentPath, catalogRelativePath), "\\", "/");
+
+            // A remote URL is left as it is. The local paths are kept to the catalog's folder and used with their
+            // "." and ".." parts worked out, so the file that is read or deleted is the one that was checked.
+            final String local = remote ? entryPath : getPathWithinCatalogFolder(parentPath, entryPath);
+            final String dest  = getPathWithinCatalogFolder(destParentPath, entryPathDest);
+            withinCatalogFolder = local != null && dest != null;
+            if (withinCatalogFolder) {
+                entryPath = local;
+                entryPathDest = dest;
+            } else {
+                log.warn("The catalog entry with URI \"{}\" gives the path \"{}\", which leads outside of the catalog's folder {}. Its file is not used.", uri, catalogRelativePath, parentPath);
+            }
         }
+
+        /**
+         * Tells whether the entry's file is inside the catalog's folder, where it can be read, replaced or deleted.
+         * When it isn't, the paths are left as they were worked out and must not be used.
+         *
+         * @return <b>true</b> if the local path, and the path the file is put at, are inside the catalog's folder.
+         */
+        public boolean isWithinCatalogFolder() {
+            return withinCatalogFolder;
+        }
+    }
+
+    /**
+     * Gets the path that a catalog entry gives for its file, with its "." and ".." parts worked out, if that path is
+     * inside the catalog's folder.
+     *
+     * <p>The path is compared as it is written, without following links, so a file that a site or a pipeline keeps
+     * elsewhere and links into the folder is inside it. A path that leads by another route to a file that really is
+     * inside the folder is inside it too: an entry whose absolute URI was written with the real path of an archive
+     * that XNAT reaches through a link gets an ID that starts with ".." from
+     * {@link #formalizeCatalog(CatCatalogI, String, String, UserI, EventMetaI)}, which works out the ID from the URI as
+     * it is written. The folder itself is not inside.</p>
+     *
+     * @param catalogFolder The catalog's folder.
+     * @param path          The full path that the entry gives for its file.
+     *
+     * @return The path with its "." and ".." parts worked out, or null if it leads anywhere but inside the folder.
+     */
+    @Nullable
+    public static String getPathWithinCatalogFolder(final String catalogFolder, final String path) {
+        if (StringUtils.isAnyBlank(catalogFolder, path)) {
+            return null;
+        }
+        try {
+            final Path normalized = Paths.get(path).normalize();
+            final Path target     = normalized.toAbsolutePath().normalize();
+            final Path folder     = Paths.get(catalogFolder).toAbsolutePath().normalize();
+            if (isBelow(target, folder)) {
+                return normalized.toString();
+            }
+            final Path realFolder = folder.toRealPath();
+            if (realFolder.getNameCount() > 0 && isBelow(realPathOf(target), realFolder)) {
+                return normalized.toString();
+            }
+        } catch (IOException | RuntimeException e) {
+            // A path that can't be worked out, or whose folder doesn't exist, isn't inside the folder by where it really
+            // leads.
+        }
+        return null;
+    }
+
+    /**
+     * Gets where a path really leads. A file that doesn't exist leads to where its folder really is: a catalog entry
+     * may name a file without the ".gz" that its file has on disk, which is found when the file is read.
+     */
+    private static Path realPathOf(final Path path) throws IOException {
+        try {
+            return path.toRealPath();
+        } catch (NoSuchFileException e) {
+            final Path parent = path.getParent();
+            if (parent == null || path.getFileName() == null) {
+                throw e;
+            }
+            return parent.toRealPath().resolve(path.getFileName());
+        }
+    }
+
+    private static boolean isBelow(final Path path, final Path folder) {
+        return path.startsWith(folder) && !path.equals(folder);
     }
 
     public static Stats getFileStats(CatCatalogI cat, String parentPath, String project) {
@@ -1721,12 +1812,25 @@ public class CatalogUtils {
 
         List<String> duplicates = new ArrayList<>();
 
+        // Every file has to land inside the resource's folder, links included, so all are checked before any is written.
+        final List<String> instances = new ArrayList<>();
+        for (final FileWriterWrapperI fileWriter : fileWriters) {
+            final String filename = Paths.get(StringUtils.replace(fileWriter.getName(), "\\", "/")).getFileName().toString();
+            if (!(extract && ZipUtils.isCompressedFile(filename))) {
+                instances.add(containedInstance(resolveInstance(fileWriter.getNestedPath(), destination, filename)));
+            }
+        }
+        requireInsideFolder(destinationDir.toFile(), instances);
+
         for (final FileWriterWrapperI fileWriter : fileWriters) {
             final String filename = Paths.get(StringUtils.replace(fileWriter.getName(), "\\", "/")).getFileName().toString();
             if (extract && ZipUtils.isCompressedFile(filename)) {
                 log.debug("Found archive file {}", filename);
                 final FileExtractor extractor = new FileExtractor();
-                final List<File>    files     =  extractor.extract(filename, fileWriter.getInputStream(), destinationDir, overwrite, ci);
+                // An entry whose name leads outside of the resource's folder fails the upload with an
+                // UnsafePathException. The file route answers that as a bad request with the reason. Other
+                // callers report it in their own way: a queued upload, for one, ends as a failed workflow.
+                final List<File>    files     = extractor.extract(filename, fileWriter.getInputStream(), destinationDir, overwrite, ci);
                 for (final File file : files) {
                     if (!file.isDirectory() && XNAT_CATALOGABLE_FILE_FILTER.accept(file)) {
                         // relative path is used to compare to existing catalog entries, and add if missing.
@@ -1742,18 +1846,9 @@ public class CatalogUtils {
                     duplicates.addAll(extractor.getDuplicates());
                 }
             } else {
-                final String instance;
-                if (!StringUtils.isBlank(fileWriter.getNestedPath())) {
-                    instance = makePath(fileWriter.getNestedPath(), filename);
-                } else if (StringUtils.isBlank(destination)) {
-                    instance = filename;
-                } else if (destination.startsWith("/")) {
-                    instance = destination.substring(1);
-                } else {
-                    instance = destination;
-                }
+                final String instance = containedInstance(resolveInstance(fileWriter.getNestedPath(), destination, filename));
 
-                final File saveTo = destinationDir.resolve(instance).toFile();
+                final File saveTo = stagingFile(destinationDir, instance);
                 if (saveTo.isFile() && !XNAT_CATALOGABLE_FILE_FILTER.accept(saveTo)) {
                     throw new Exception("XNAT cannot catalog " + saveTo.getName());
                 }
@@ -1799,6 +1894,80 @@ public class CatalogUtils {
         writeCatalogToFile(catalogData);
 
         return duplicates;
+    }
+
+    static final String OUTSIDE_RESOURCE_FOLDER = "A file's path leads outside of its resource's folder.";
+
+    /**
+     * Gets the path, relative to a resource's folder, that an uploaded file is saved at, with its "." and ".." parts
+     * worked out. The path has to name something inside the folder: an absolute path, or one that leads out of the
+     * folder or to the folder itself, is refused. A backslash in the path is a folder separator, as in a path from
+     * Windows, so it is turned into a slash before the path is checked.
+     *
+     * @param instance The path the file is to be saved at, relative to the resource's folder.
+     *
+     * @return The path with its "." and ".." parts worked out.
+     *
+     * @throws ClientException With status 400 when the path is refused.
+     */
+    static String containedInstance(final String instance) throws ClientException {
+        final Path path;
+        try {
+            path = Paths.get(StringUtils.replaceChars(StringUtils.defaultString(instance), '\\', '/')).normalize();
+        } catch (InvalidPathException e) {
+            throw new ClientException(Status.CLIENT_ERROR_BAD_REQUEST, OUTSIDE_RESOURCE_FOLDER);
+        }
+        if (path.isAbsolute() || path.toString().isEmpty() || path.startsWith("..")) {
+            throw new ClientException(Status.CLIENT_ERROR_BAD_REQUEST, OUTSIDE_RESOURCE_FOLDER);
+        }
+        return path.toString().replace('\\', '/');
+    }
+
+    /**
+     * Gets the file an upload is written to. It has to be inside the folder it is written into, however its path is
+     * written. On this line an upload is written straight into its resource's folder, so that is the folder.
+     *
+     * @param tmpRoot  The folder the upload is written into.
+     * @param instance The path the file is to be saved at, relative to the folder.
+     *
+     * @return The file in the folder.
+     *
+     * @throws ClientException With status 400 when the path leads outside of the folder.
+     */
+    static File stagingFile(final Path tmpRoot, final String instance) throws ClientException {
+        try {
+            return FileUtils.resolveWithin(tmpRoot.toFile(), instance);
+        } catch (UnsafePathException e) {
+            throw new ClientException(Status.CLIENT_ERROR_BAD_REQUEST, OUTSIDE_RESOURCE_FOLDER);
+        }
+    }
+
+    /**
+     * Checks that each of the paths leads to a place inside the folder, following any links already in it.
+     *
+     * @param folder    The resource's folder.
+     * @param instances The paths, relative to the folder.
+     *
+     * @throws ClientException With status 400 when any path leads outside of the folder.
+     */
+    static void requireInsideFolder(final File folder, final Collection<String> instances) throws ClientException {
+        for (final String instance : instances) {
+            try {
+                FileUtils.resolveWithin(folder, instance);
+            } catch (UnsafePathException | InvalidPathException e) {
+                throw new ClientException(Status.CLIENT_ERROR_BAD_REQUEST, OUTSIDE_RESOURCE_FOLDER);
+            }
+        }
+    }
+
+    private static String resolveInstance(final String nestedPath, final String destination, final String filename) {
+        if (!StringUtils.isBlank(nestedPath)) {
+            return makePath(nestedPath, filename);
+        }
+        if (StringUtils.isBlank(destination)) {
+            return filename;
+        }
+        return destination.startsWith("/") ? destination.substring(1) : destination;
     }
 
     private static String makePath(String nestedPath, String name) {
